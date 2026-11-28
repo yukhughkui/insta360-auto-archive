@@ -254,10 +254,39 @@ def compress_video(src: Path, state: dict) -> None:
 
     log(f"开始压缩（CodecFoundry CLI）：{src.name}")
     try:
-        proc = subprocess.run(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace", timeout=7200,
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
+        kept = []
+        for raw in proc.stdout:
+            line = raw.decode("gbk", errors="replace").rstrip()
+            if not line:
+                continue
+            kept.append(line)
+            if len(kept) > 60:
+                kept.pop(0)
+            # 只把关键行和进度行打到窗口，逐帧细节不刷屏
+            if ("[进度]" in line or "[开始]" in line or "[校验]" in line
+                    or "压缩报告" in line or "汇总" in line or "[警告]" in line):
+                if "[进度]" in line:
+                    # 精简软件原始行：去掉 GPU/CPU 编号等冗长前缀，原地刷新
+                    import re as _re
+                    tm = _re.search(r"时间\s+(\S+)", line)
+                    sp = _re.search(r"speed\s+(\S+)", line)
+                    retry = "（择优重试）" if "择优" in line else ""
+                    short = f"压缩中{retry}  已处理 {tm.group(1) if tm else '?'}  速度 {sp.group(1) if sp else '?'}  "
+                    try:
+                        print("\r  " + short, end="", flush=True)
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        print(flush=True)
+                        print("  " + line, flush=True)
+                    except Exception:
+                        pass
+        proc.wait(timeout=7200)
+        output = "\n".join(kept)
     except subprocess.TimeoutExpired:
         log(f"压缩超时：{src.name}")
         return
@@ -266,7 +295,7 @@ def compress_video(src: Path, state: dict) -> None:
         return
 
     if proc.returncode != 0:
-        log(f"CodecFoundry 返回 {proc.returncode}：{(proc.stderr or proc.stdout)[-800:]}")
+        log(f"CodecFoundry 返回 {proc.returncode}：{output[-800:]}")
         return
 
     if not wait_file_stable(cf_out):
