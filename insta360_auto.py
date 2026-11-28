@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -102,6 +103,42 @@ def scan_card_videos() -> list:
     return sorted(found)
 
 
+def copy_with_progress(src: Path, dst: Path) -> None:
+    """分块复制，在屏幕上实时显示百分比、速度和剩余时间（日志里只记开始/完成）。"""
+    total = src.stat().st_size
+    copied = 0
+    start = time.time()
+    last = 0.0
+    chunk = 8 * 1024 * 1024  # 8 MB
+    with src.open("rb") as fsrc, dst.open("wb") as fdst:
+        while True:
+            buf = fsrc.read(chunk)
+            if not buf:
+                break
+            fdst.write(buf)
+            copied += len(buf)
+            now = time.time()
+            if now - last >= 1.0 or copied == total:
+                pct = copied / total * 100 if total else 100
+                speed = copied / (now - start) / 1024 ** 2 if now > start else 0
+                eta = (total - copied) / (copied / (now - start)) if copied else 0
+                eta_m, eta_s = int(eta // 60), int(eta % 60)
+                line = (
+                    f"\r  {pct:5.1f}%  {copied/1024**3:.2f}/{total/1024**3:.2f} GB  "
+                    f"{speed:.0f} MB/s  剩余 {eta_m:02d}:{eta_s:02d}   "
+                )
+                try:
+                    print(line, end="", flush=True)
+                except Exception:
+                    pass
+                last = now
+    try:
+        print(flush=True)  # 进度行结束后换行
+    except Exception:
+        pass
+    shutil.copystat(src, dst)
+
+
 def copy_from_card() -> list:
     """把卡里的 MP4 复制进「上传」，返回本次新复制的文件列表。"""
     log(f"扫描 TF 卡：{CARD_DIR}")
@@ -122,7 +159,7 @@ def copy_from_card() -> list:
                 log(f"跳过（上传文件夹已有同尺寸文件）：{src.name}")
                 continue
             log(f"复制：{src.name}")
-            shutil.copy2(src, dst)
+            copy_with_progress(src, dst)
             new_files.append(dst)
         except Exception as e:
             log(f"复制失败 {src.name}：{e}")
