@@ -1,0 +1,289 @@
+# -*- coding: utf-8 -*-
+"""
+影石自动归档助手 —— 插卡后手动运行，一次性跑完即退出（不常驻后台）
+
+  运行 → 只从 E:\\DCIM\\Camera01 复制 MP4（LRV 一律不碰）到「上传」
+       → 调用 CodecFoundry 自身 CLI 压缩到「压缩」
+       → 在「自动上传」建立硬链接（与「压缩」同一份数据，不占额外空间）
+       → 百度网盘客户端「自动备份」自动上传 → 程序退出
+
+设计要点：
+  1. 纯 Python 标准库，无需 pip 安装依赖。
+  2. 压缩用本机 CodecFoundry.exe --cli，编码核心、校验、报告全部由软件自己完成。
+  3. 「自动上传」用 NTFS 硬链接指向「压缩」里的文件：两个路径、一份数据，零额外占用。
+  4. 只认 .mp4；影石的 .LRV 低清预览文件自动排除。
+  5. 一次性运行，跑完退出；不检测盘符插拔、不常驻、不轮询。
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import time
+from datetime import datetime
+from pathlib import Path
+
+# ============================ 配置 ============================
+ROOT = Path(r"D:\影石360")
+CARD_DIR = Path(r"E:\DCIM\Camera01")      # TF 卡上影石视频的固定位置
+UPLOAD_DIR = ROOT / "上传"
+COMPRESS_DIR = ROOT / "压缩"
+STAGING_DIR = ROOT / "自动上传"
+TOOL_DIR = ROOT / "_自动化工具"
+TEMP_DIR = TOOL_DIR / "temp"
+LOG_FILE = TOOL_DIR / "run.log"
+STATE_FILE = TOOL_DIR / "state.json"
+
+CODECFOUNDRY = Path(r"D:\software\CodecFoundry\CodecFoundry.exe")
+CF_OUT_DIR = TEMP_DIR / "codecfoundry_out"   # 软件先写这里，确认完成后才放进「压缩」
+
+VIDEO_EXTS = {".mp4"}                       # 只认 MP4，LRV 等一概不碰
+
+# AV1 参数：对齐 CodecFoundry settings.json（cq_av1 28.405 / preset p7 / lookahead 30 / fullres）
+AV1_PRESET = "p7"
+AV1_CQ = "28.405"
+AV1_LOOKAHEAD = "30"
+AV1_MULTIPASS = "fullres"
+# ==============================================================
+
+
+def log(msg: str) -> None:
+    """同时输出到窗口和 run.log，日志超过 2MB 自动轮转。"""
+    line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}"
+    try:
+        print(line, flush=True)
+    except Exception:
+        pass
+    try:
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > 2 * 1024 * 1024:
+            LOG_FILE.replace(LOG_FILE.with_name("run.old.log"))
+        with LOG_FILE.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
+def ensure_dirs() -> None:
+    for d in (UPLOAD_DIR, COMPRESS_DIR, STAGING_DIR, TOOL_DIR, TEMP_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def load_state() -> dict:
+    if STATE_FILE.exists():
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("processed", [])
+                return data
+        except Exception:
+            pass
+    return {"processed": []}
+
+
+def save_state(state: dict) -> None:
+    try:
+        STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as e:
+        log(f"状态保存失败：{e}")
+
+
+def scan_card_videos() -> list:
+    """只扫 E:\\DCIM\\Camera01 这一层目录下的 .mp4（大小写都认），LRV 不会命中。"""
+    if not CARD_DIR.exists():
+        return None
+    found = []
+    try:
+        for p in CARD_DIR.iterdir():
+            if p.is_file() and p.suffix.lower() in VIDEO_EXTS:
+                found.append(p)
+    except Exception as e:
+        log(f"读取 {CARD_DIR} 失败：{e}")
+        return []
+    return sorted(found)
+
+
+def copy_from_card() -> list:
+    """把卡里的 MP4 复制进「上传」，返回本次新复制的文件列表。"""
+    log(f"扫描 TF 卡：{CARD_DIR}")
+    if not CARD_DIR.exists():
+        log(f"找不到 TF 卡目录：{CARD_DIR}")
+        log("请确认：卡已插好、盘符是 E:、且 DCIM\\Camera01 文件夹存在")
+        return []
+    videos = scan_card_videos()
+    if not videos:
+        log("卡里没有找到 MP4 文件（LRV 预览文件不会被处理）")
+        return []
+    log(f"找到 {len(videos)} 个 MP4 文件")
+    new_files = []
+    for src in videos:
+        dst = UPLOAD_DIR / src.name
+        try:
+            if dst.exists() and dst.stat().st_size == src.stat().st_size:
+                log(f"跳过（上传文件夹已有同尺寸文件）：{src.name}")
+                continue
+            log(f"复制：{src.name}")
+            shutil.copy2(src, dst)
+            new_files.append(dst)
+        except Exception as e:
+            log(f"复制失败 {src.name}：{e}")
+    log(f"复制结束，本次新增 {len(new_files)} 个文件")
+    return new_files
+
+
+def file_key(p: Path) -> str:
+    st = p.stat()
+    return f"{p.name}|{st.st_size}|{st.st_mtime_ns}"
+
+
+def wait_file_stable(path: Path, rounds: int = 3, interval: int = 3, timeout: int = 7200) -> bool:
+    """等输出文件出现且连续 N 次大小不变。"""
+    deadline = time.time() + timeout
+    last_size = None
+    hits = 0
+    while time.time() < deadline:
+        try:
+            if path.exists() and path.stat().st_size > 0:
+                size = path.stat().st_size
+                if size == last_size:
+                    hits += 1
+                    if hits >= rounds:
+                        return True
+                else:
+                    last_size = size
+                    hits = 1
+            else:
+                last_size, hits = None, 0
+        except OSError:
+            pass
+        time.sleep(interval)
+    return False
+
+
+def make_hardlink(src: Path, dst: Path) -> bool:
+    """
+    在「自动上传」建立指向「压缩」文件的硬链接：
+    两个路径指向同一份数据，不额外占用磁盘空间。
+    若文件系统不支持，退回复制并明确记录。
+    """
+    try:
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        os.link(src, dst)
+        return True
+    except OSError as e:
+        log(f"硬链接不可用（{e}），退回复制：{dst.name}")
+        try:
+            shutil.copy2(src, dst)
+            return True
+        except Exception as e2:
+            log(f"复制也失败：{e2}")
+            return False
+
+
+def compress_video(src: Path, state: dict) -> None:
+    """调用 CodecFoundry 自身 CLI 压缩，完成后在「自动上传」建硬链接。"""
+    key = file_key(src)
+    if key in state["processed"]:
+        log(f"跳过（已处理过）：{src.name}")
+        return
+
+    out_name = src.stem + ".mp4"
+    final_out = COMPRESS_DIR / out_name
+    if final_out.exists():
+        log(f"「压缩」里已有同名文件，跳过：{out_name}")
+        state["processed"].append(key)
+        save_state(state)
+        return
+
+    CF_OUT_DIR.mkdir(parents=True, exist_ok=True)
+    cf_out = CF_OUT_DIR / out_name
+    if cf_out.exists():
+        try:
+            cf_out.unlink()
+        except Exception:
+            pass
+
+    cmd = [
+        str(CODECFOUNDRY), "--cli", str(src),
+        "--codec", "av1",
+        "--cq", AV1_CQ,
+        "--preset", AV1_PRESET,
+        "--lookahead", AV1_LOOKAHEAD,
+        "--multipass", AV1_MULTIPASS,
+        "--container", "mp4",
+        "--output-dir", str(CF_OUT_DIR),
+        "--non-strict-validation",
+    ]
+
+    log(f"开始压缩（CodecFoundry CLI）：{src.name}")
+    try:
+        proc = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", timeout=7200,
+        )
+    except subprocess.TimeoutExpired:
+        log(f"压缩超时：{src.name}")
+        return
+    except Exception as e:
+        log(f"CodecFoundry 启动失败 {src.name}：{e}")
+        return
+
+    if proc.returncode != 0:
+        log(f"CodecFoundry 返回 {proc.returncode}：{(proc.stderr or proc.stdout)[-800:]}")
+        return
+
+    if not wait_file_stable(cf_out):
+        log(f"未找到稳定的压缩输出：{out_name}")
+        return
+
+    try:
+        shutil.copy2(cf_out, final_out)   # 「压缩」里这份是真实数据
+        cf_out.unlink()
+    except Exception as e:
+        log(f"写入「压缩」失败 {out_name}：{e}")
+        return
+
+    if not make_hardlink(final_out, STAGING_DIR / out_name):
+        log(f"「自动上传」未生成：{out_name}")
+        return
+
+    state["processed"].append(key)
+    save_state(state)
+    src_gb = src.stat().st_size / 1024 ** 3
+    out_gb = final_out.stat().st_size / 1024 ** 3
+    log(f"压缩完成：{src.name}（{src_gb:.2f} GB → {out_gb:.2f} GB）")
+    log(f"已硬链接到「自动上传」：{out_name}（不额外占空间，等客户端上传）")
+
+
+def main() -> None:
+    ensure_dirs()
+    log("=" * 70)
+    log("影石自动归档助手（一次性运行，跑完退出）")
+    log(f"TF 卡目录：{CARD_DIR}（只处理 MP4，跳过 LRV）")
+    log(f"上传：{UPLOAD_DIR}")
+    log(f"压缩：{COMPRESS_DIR}")
+    log(f"自动上传：{STAGING_DIR}  ← 百度网盘「自动备份」选这个文件夹，硬链接不占额外空间")
+    log(f"压缩方式：CodecFoundry CLI / AV1 / preset {AV1_PRESET} / CQ {AV1_CQ}")
+    log("=" * 70)
+
+    if not CODECFOUNDRY.exists():
+        log(f"错误：找不到 CodecFoundry：{CODECFOUNDRY}")
+        log("流程中止。")
+        return
+
+    new_files = copy_from_card()
+    if not new_files:
+        log("没有新文件需要处理，流程结束。")
+        return
+
+    state = load_state()
+    for f in new_files:
+        compress_video(f, state)
+
+    log("=" * 70)
+    log(f"本次流程结束，共处理 {len(new_files)} 个文件。程序即将退出。")
+    log("=" * 70)
+
+
+if __name__ == "__main__":
+    main()
