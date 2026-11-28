@@ -64,6 +64,18 @@ def log(msg: str) -> None:
         pass
 
 
+def fmt_duration(seconds: float) -> str:
+    """把秒数格式化成易读的时长，用于末尾总结。"""
+    total = int(round(seconds))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h} 小时 {m:02d} 分 {s:02d} 秒"
+    if m:
+        return f"{m} 分 {s:02d} 秒"
+    return f"{s} 秒"
+
+
 def ensure_dirs() -> None:
     for d in (UPLOAD_DIR, COMPRESS_DIR, STAGING_DIR, TOOL_DIR, TEMP_DIR):
         d.mkdir(parents=True, exist_ok=True)
@@ -322,6 +334,7 @@ def compress_video(src: Path, state: dict) -> None:
 
 
 def main() -> None:
+    t_start = time.time()
     ensure_dirs()
     log("=" * 70)
     log("影石自动归档助手（一次性运行，跑完退出）")
@@ -335,19 +348,35 @@ def main() -> None:
     if not CODECFOUNDRY.exists():
         log(f"错误：找不到 CodecFoundry：{CODECFOUNDRY}")
         log("流程中止。")
+        log(f"本次耗时：{fmt_duration(time.time() - t_start)}")
         return
 
+    t_copy = time.time()
     new_files = copy_from_card()
+    copy_secs = time.time() - t_copy
+
     if not new_files:
         log("没有新文件需要处理，流程结束。")
+        log("=" * 70)
+        log("本次耗时统计：")
+        log(f"  复制：{fmt_duration(copy_secs)}（没有新文件）")
+        log("  压缩：0 秒（没有新文件）")
+        log(f"  合计：{fmt_duration(time.time() - t_start)}")
+        log("=" * 70)
         return
 
     state = load_state()
+    t_compress = time.time()
     for f in new_files:
         compress_video(f, state)
+    compress_secs = time.time() - t_compress
 
     log("=" * 70)
     log(f"本次流程结束，共处理 {len(new_files)} 个文件。程序即将退出。")
+    log("本次耗时统计：")
+    log(f"  复制（含扫描）：{fmt_duration(copy_secs)}")
+    log(f"  压缩（含硬链接）：{fmt_duration(compress_secs)}")
+    log(f"  合计：{fmt_duration(time.time() - t_start)}")
     log("=" * 70)
 
 
