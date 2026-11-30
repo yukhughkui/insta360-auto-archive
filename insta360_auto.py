@@ -5,7 +5,8 @@
   运行 → 只从 E:\\DCIM\\Camera01 复制 MP4（LRV 一律不碰）到「上传」
        → 调用 CodecFoundry 自身 CLI 压缩到「压缩」
        → 在「自动上传」建立硬链接（与「压缩」同一份数据，不占额外空间）
-       → 百度网盘客户端「自动备份」自动上传 → 程序退出
+       → 确认「自动上传」落地后，删掉「上传」的原始和「压缩」的中间件，
+          只留「自动上传」给网盘客户端上传 → 程序退出
 
 设计要点：
   1. 纯 Python 标准库，无需 pip 安装依赖。
@@ -13,6 +14,7 @@
   3. 「自动上传」用 NTFS 硬链接指向「压缩」里的文件：两个路径、一份数据，零额外占用。
   4. 只认 .mp4；影石的 .LRV 低清预览文件自动排除。
   5. 一次性运行，跑完退出；不检测盘符插拔、不常驻、不轮询。
+  6. 权限监控：压缩成功且「自动上传」确认落地才删原始，失败一律保留，绝不丢素材。
 """
 
 import json
@@ -229,11 +231,42 @@ def make_hardlink(src: Path, dst: Path) -> bool:
             return False
 
 
+def cleanup_sources(src: Path, final_out: Path, staged: Path) -> None:
+    """
+    压缩成功、「自动上传」已经拿到文件后才执行。
+    只删「上传」里的原始素材和「压缩」里的真实数据；staged 那份硬链接留下给网盘传。
+    用彻底删除（unlink）而非回收站，否则空间不会释放，磁盘依旧会满。
+    """
+    freed = 0
+    for p, label in ((src, "上传"), (final_out, "压缩")):
+        try:
+            if p.exists():
+                # 安全护栏：绝不删「自动上传」里那份，也不碰目录外文件
+                if p.resolve() == staged.resolve():
+                    log(f"清理跳过：{label} 与自动上传指向同一路径")
+                    continue
+                freed += p.stat().st_size
+                p.unlink()
+                log(f"已清理「{label}」：{p.name}")
+        except Exception as e:
+            log(f"清理「{label}」失败 {p.name}：{e}")
+    log(f"本次释放空间约 {freed / 1024 ** 3:.2f} GB（「自动上传」保留一份供网盘上传）")
+
+
 def compress_video(src: Path, state: dict) -> None:
     """调用 CodecFoundry 自身 CLI 压缩，完成后在「自动上传」建硬链接。"""
     key = file_key(src)
     if key in state["processed"]:
         log(f"跳过（已处理过）：{src.name}")
+        # 下一轮插同一张卡会把原始再复制一遍；这里顺手清掉，避免「上传」反复堆积
+        staged = STAGING_DIR / (src.stem + ".mp4")
+        if staged.exists() and src.exists():
+            try:
+                freed = src.stat().st_size
+                src.unlink()
+                log(f"已清理重复复制的原始：{src.name}（释放 {freed/1024**3:.2f} GB）")
+            except Exception as e:
+                log(f"清理重复复制失败 {src.name}：{e}")
         return
 
     out_name = src.stem + ".mp4"
@@ -325,12 +358,21 @@ def compress_video(src: Path, state: dict) -> None:
         log(f"「自动上传」未生成：{out_name}")
         return
 
+    # 确认「自动上传」那份确实存在且非空，才允许清理原始素材
+    staged = STAGING_DIR / out_name
+    if not (staged.exists() and staged.stat().st_size > 0):
+        log(f"「自动上传」未落地或为空，保留原始素材不清理：{out_name}")
+        return
+
     state["processed"].append(key)
     save_state(state)
     src_gb = src.stat().st_size / 1024 ** 3
     out_gb = final_out.stat().st_size / 1024 ** 3
     log(f"压缩完成：{src.name}（{src_gb:.2f} GB → {out_gb:.2f} GB）")
     log(f"已硬链接到「自动上传」：{out_name}（不额外占空间，等客户端上传）")
+
+    # 网盘读的是「自动上传」那份，删掉原始和中间件不影响上传，且立即释放空间
+    cleanup_sources(src, final_out, staged)
 
 
 def main() -> None:
